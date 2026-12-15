@@ -34,11 +34,7 @@
     "socket.io": "^4.8.4"
   },
   "devDependencies": {
-    "jest": "^29.7.0",
-    "mongodb-memory-server": "^10.1.4",
-    "nodemon": "^3.1.9",
-    "socket.io-client": "^4.8.4",
-    "supertest": "^7.0.0"
+    "nodemon": "^3.1.9"
   },
   "overrides": {
     "mongodb": "^6.22.0"
