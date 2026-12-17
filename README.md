@@ -1,16 +1,15 @@
 # Food Delivery Backend (`API_CONTRACT.md` v1.1 + Addendum v1.2)
 
-Render-ready **Node.js 18+ / Express / MongoDB Atlas M0 (Mongoose) / Socket.IO** backend written in **100% plain CommonJS JavaScript** serving both the **Customer Website** and **Admin Dashboard**, tuned for free-tier reliability, low bandwidth, and hardened abuse protection.
+Render-ready **Node.js 18+ / Express / MongoDB Atlas M0 (Mongoose) / Socket.IO** backend written in **100% plain CommonJS JavaScript** serving both the **Customer Website** and **Admin Dashboard**, tuned for free-tier reliability, low bandwidth, hardened abuse protection, and zero-shell production startup.
 
 ---
 
 ## Tech Stack
 - **Runtime & Framework**: Node.js 18+, Express 4 (CommonJS `.js`)
-- **Database**: MongoDB Atlas M0 (`food_delivery_v2`) via Mongoose (`maxPoolSize: 5`, `autoIndex: false` in production)
+- **Database**: MongoDB Atlas M0 (`food_delivery_v2`) via Mongoose (`maxPoolSize: 5`, `autoIndex: false` in production) + raw MongoDB driver (`getDB()`) for automatic production index synchronization
 - **Realtime**: Socket.IO 4 on the same HTTP server (`websocket` transport only, ID-only payloads, no change streams)
 - **Auth & Security**: JWT (`jsonwebtoken`), `bcryptjs`, `helmet`, strict `cors`, `express-rate-limit`, MongoDB TTL lockout (`LoginLockout`), `express-mongo-sanitize`, `joi`, `compression`, `morgan`, upload magic-byte checks, optional Cloudflare Turnstile
 - **Uploads & Payments**: `multer` (memory storage only) + `cloudinary` (1200 px max, `q_auto`, `f_auto`, auto-cleanup on replace/delete), `razorpay` (HMAC-SHA256 verification & raw-body webhooks)
-- **Tests**: Jest, Supertest, `mongodb-memory-server`, `socket.io-client`
 
 ---
 
@@ -18,79 +17,72 @@ Render-ready **Node.js 18+ / Express / MongoDB Atlas M0 (Mongoose) / Socket.IO**
 
 ```text
 .
-├── .env.example                 # Environment variable template (names only)
-├── .gitignore                   # Ignores node_modules, .env*, coverage, logs, .DS_Store
-├── README.md                    # Setup, free-tier notes, realtime & deployment guide
+├── .env.example                 # Local-only env variable template (gitignored; untracked)
+├── .gitignore                   # Ignores node_modules, .env*, .env.example, coverage, logs, .DS_Store
+├── README.md                    # Setup, startup automation, free-tier notes, realtime & deploy guide
 ├── package.json                 # Dependencies, Node 18+ engine, npm scripts
 ├── package-lock.json            # Deterministic npm lockfile
-├── postman/
-│   └── food-delivery-backend.postman_collection.json
-├── src/
-│   ├── app.js                   # Express app, security middleware, CORS, routes
-│   ├── server.js                # HTTP server, Socket.IO attach, graceful shutdown
-│   ├── config/
-│   │   ├── cloudinary.js        # Cloudinary upload (1200px, q_auto, f_auto) & delete
-│   │   ├── commonPasswords.json # Common-password blocklist for registration
-│   │   ├── cors.js              # Shared CORS allowlist for REST API & Socket.IO
-│   │   ├── db.js                # Atlas M0 Mongoose connection pool config
-│   │   ├── disposableDomains.json # Disposable email domain blocklist
-│   │   ├── env.js               # Env loader & production JWT_SECRET validation
-│   │   ├── fees.js              # Delivery fee & GST constants
-│   │   └── razorpay.js          # Razorpay client factory
-│   ├── controllers/
-│   │   ├── adminController.js   # Dashboard $facet stats (cached 45s), payments, users
-│   │   ├── authController.js    # Register/login, Turnstile, email+IP lockout, tokens
-│   │   ├── orderController.js   # Server-priced orders, status lifecycle, refunds
-│   │   ├── paymentController.js # Razorpay verify, retry, raw-body webhooks
-│   │   ├── productController.js # Public menu & admin product CRUD + text search
-│   │   └── vendorController.js  # Public & admin vendor CRUD + text search
-│   ├── middleware/
-│   │   ├── auth.js              # JWT verify + DB role re-check
-│   │   ├── cacheControl.js      # Addendum B Cache-Control headers
-│   │   ├── errorHandler.js      # Safe error formatting (no body logs / prod stacks)
-│   │   ├── idempotency.js       # Order Idempotency-Key deduplication
-│   │   ├── rateLimiter.js       # Addendum C IP/user/admin rate limiters + Retry-After
-│   │   ├── upload.js            # Multer memory storage + JPEG/PNG/WEBP magic bytes
-│   │   └── validate.js          # Joi validation, ObjectId & search sanitizers
-│   ├── models/
-│   │   ├── LoginLockout.js      # Email+IP SHA-256 lockout records with TTL index
-│   │   ├── Order.js             # Orders + compound/partial indexes
-│   │   ├── Product.js           # Menu items + compound & $text search indexes
-│   │   ├── User.js              # Users + unique email index
-│   │   └── Vendor.js            # Restaurants + $text search & sort indexes
-│   ├── realtime/
-│   │   └── index.js             # Socket.IO server, room auth, caps & ID-only emitters
-│   ├── routes/
-│   │   ├── authRoutes.js
-│   │   ├── orderRoutes.js
-│   │   ├── paymentRoutes.js
-│   │   ├── productRoutes.js
-│   │   ├── vendorRoutes.js
-│   │   └── admin/               # Admin auth, dashboard, vendors, products, orders, payments, users
-│   ├── scripts/
-│   │   ├── cleanupCancelledOrders.js # Optional old unpaid Cancelled order cleanup
-│   │   └── syncIndexes.js       # Required post-deploy index sync & unique email check
-│   ├── seed/
-│   │   ├── seedAdmin.js         # Creates/promotes admin from ADMIN_* env vars
-│   │   └── seedDemoData.js      # Local-only demo data seeder (blocked in production)
-│   └── utils/
-│       ├── apiResponse.js       # Unified response envelope & pagination helpers
-│       ├── asyncHandler.js      # Async Express error wrapper
-│       ├── loginLockout.js      # Email+IP lockout counter & hash helpers
-│       ├── orderPricing.js      # Server-side subtotal, delivery fee & GST math
-│       └── statsCache.js        # 45 s in-memory dashboard stats cache
-└── tests/
-    ├── setup.js                 # mongodb-memory-server lifecycle & index sync
-    ├── api.test.js              # 18 v1.1 API contract integration tests
-    ├── security.test.js         # 11 rate-limit, lockout, CORS, search & auth tests
-    └── realtime.test.js         # 6 Socket.IO auth, room, cap & debounce tests
+└── src/
+    ├── app.js                   # Express app, security middleware, CORS, routes
+    ├── server.js                # HTTP/Socket.IO server, prod auto-setup, graceful shutdown
+    ├── config/
+    │   ├── cloudinary.js        # Cloudinary upload (1200px, q_auto, f_auto) & delete
+    │   ├── commonPasswords.json # Common-password blocklist for registration
+    │   ├── cors.js              # Shared CORS allowlist for REST API & Socket.IO
+    │   ├── db.js                # Atlas M0 Mongoose pool config + getDB() raw driver helper
+    │   ├── disposableDomains.json # Disposable email domain blocklist
+    │   ├── env.js               # Env loader & production JWT_SECRET validation
+    │   ├── fees.js              # Delivery fee & GST constants
+    │   └── razorpay.js          # Razorpay client factory
+    ├── controllers/
+    │   ├── adminController.js   # Dashboard $facet stats (cached 45s), payments, users
+    │   ├── authController.js    # Register/login, Turnstile, email+IP lockout, tokens
+    │   ├── orderController.js   # Server-priced orders, status lifecycle, refunds
+    │   ├── paymentController.js # Razorpay verify, retry, raw-body webhooks
+    │   ├── productController.js # Public menu & admin product CRUD + text search
+    │   └── vendorController.js  # Public & admin vendor CRUD + text search
+    ├── middleware/
+    │   ├── auth.js              # JWT verify + DB role re-check
+    │   ├── cacheControl.js      # Addendum B Cache-Control headers
+    │   ├── errorHandler.js      # Safe error formatting (no body logs / prod stacks)
+    │   ├── idempotency.js       # Order Idempotency-Key deduplication
+    │   ├── rateLimiter.js       # Addendum C IP/user/admin rate limiters + Retry-After
+    │   ├── upload.js            # Multer memory storage + JPEG/PNG/WEBP magic bytes
+    │   └── validate.js          # Joi validation, ObjectId & search sanitizers
+    ├── models/
+    │   ├── LoginLockout.js      # Email+IP SHA-256 lockout records with TTL index
+    │   ├── Order.js             # Orders + compound/partial indexes
+    │   ├── Product.js           # Menu items + compound & $text search indexes
+    │   ├── User.js              # Users + unique email index
+    │   └── Vendor.js            # Restaurants + $text search & sort indexes
+    ├── realtime/
+    │   └── index.js             # Socket.IO server, room auth, caps & ID-only emitters
+    ├── routes/
+    │   ├── authRoutes.js
+    │   ├── orderRoutes.js
+    │   ├── paymentRoutes.js
+    │   ├── productRoutes.js
+    │   ├── vendorRoutes.js
+    │   └── admin/               # Admin auth, dashboard, vendors, products, orders, payments, users
+    ├── scripts/
+    │   ├── cleanupCancelledOrders.js # Optional old unpaid Cancelled order cleanup
+    │   ├── createIndexes.js     # Raw-driver index sync & unique email verification (auto-runs in prod)
+    │   └── syncIndexes.js       # Mongoose model syncIndexes utility
+    ├── seed/
+    │   └── seedAdmin.js         # Idempotent admin creator/promoter from ADMIN_* env vars (auto-runs in prod)
+    └── utils/
+        ├── apiResponse.js       # Unified response envelope & pagination helpers
+        ├── asyncHandler.js      # Async Express error wrapper
+        ├── loginLockout.js      # Email+IP lockout counter & hash helpers
+        ├── orderPricing.js      # Server-side subtotal, delivery fee & GST math
+        └── statsCache.js        # 45 s in-memory dashboard stats cache
 ```
 
 ---
 
 ## Environment Variables (Names Only)
 
-Copy `.env.example` to `.env` and populate values (never commit `.env`):
+Configure `.env` locally (never commit `.env`; `.env.example` is also excluded via `.gitignore` and kept locally for reference):
 
 | Variable | Purpose |
 |---|---|
@@ -108,9 +100,9 @@ Copy `.env.example` to `.env` and populate values (never commit `.env`):
 | `CLOUDINARY_CLOUD_NAME` | Cloudinary cloud name |
 | `CLOUDINARY_API_KEY` | Cloudinary API key |
 | `CLOUDINARY_API_SECRET` | Cloudinary API secret |
-| `ADMIN_EMAIL` | Seeded admin login email (used by `npm run seed:admin`) |
-| `ADMIN_PASSWORD` | Seeded admin password (min 8 chars recommended, used by `npm run seed:admin`) |
-| `ADMIN_NAME` | Seeded admin display name (used by `npm run seed:admin`) |
+| `ADMIN_EMAIL` | Seeded admin login email (used by auto-seed in production & `npm run seed:admin`) |
+| `ADMIN_PASSWORD` | Seeded admin password (min 6 chars required; 8+ recommended) |
+| `ADMIN_NAME` | Seeded admin display name (used by auto-seed in production & `npm run seed:admin`) |
 | `TURNSTILE_SECRET` | *(Optional)* Cloudflare Turnstile secret key for server-side registration verification |
 
 ### Notes on `TURNSTILE_SECRET` & `ADMIN_JWT_EXPIRES_IN`
@@ -129,41 +121,38 @@ cp .env.example .env
 # Fill in MONGO_URI (with /food_delivery_v2), JWT_SECRET (32+ chars), ADMIN_*, and optional Cloudinary/Razorpay keys
 
 npm install
-npm run db:indexes   # Builds/syncs all indexes (text, unique email, compound, TTL)
-npm run seed:admin   # Creates the admin account from ADMIN_* env vars
-npm run seed:demo    # (Optional) Seeds local demo data (blocked in production)
+npm run db:indexes   # Optional locally: builds/verifies all indexes via raw MongoDB driver
+npm run seed:admin   # Optional locally: creates/promotes the admin account from ADMIN_* env vars
 npm run dev          # Starts server with nodemon on http://localhost:5000
 ```
 
 | Script | Description |
 |---|---|
-| `npm start` | Start production server (`node src/server.js`) |
+| `npm start` | Start production server (`node src/server.js`; auto-runs index sync & admin seed when `NODE_ENV=production`) |
 | `npm run dev` | Start dev server with auto-reload (`nodemon src/server.js`) |
-| `npm run db:indexes` | **REQUIRED once after deploy** — runs `syncIndexes()` on all models and verifies unique `User.email` index |
+| `npm run db:indexes` | Manually run `src/scripts/createIndexes.js` to create all collection indexes and verify unique `users.email` |
+| `npm run seed:admin` | Manually create/promote the admin account from `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME` |
 | `npm run db:cleanup-cancelled` | Safely removes old unpaid `Cancelled` orders (`--dry-run` supported, `--days=90` default, min `7`) |
-| `npm run seed:admin` | Create/promote admin account from `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME` |
-| `npm run seed:demo` | Seed local demo vendors, products, and customers (blocked in `production`) |
-| `npm test` | Run full Jest + Supertest + `mongodb-memory-server` + `socket.io-client` test suite (35 tests) |
-
-Import `postman/food-delivery-backend.postman_collection.json` into Postman to test all 34 endpoints.
 
 ---
 
-## REQUIRED Post-Deploy Step: `npm run db:indexes`
+## Automatic Production Startup Setup
 
-Because `autoIndex` is explicitly **`false` in production** (preventing costly index builds on every cold start), MongoDB Atlas will **not** create indexes automatically on deploy.
+When `NODE_ENV=production`, `src/server.js` automatically runs database setup right after `connectDB()` and before opening the HTTP/Socket.IO server—**no manual Render Shell commands are required after deploy**.
 
-You **must** run this once after your first deploy (and again whenever model indexes change):
+Startup sequence and logs:
+1. `🔧 Running production startup setup...`
+2. `syncAllIndexes()` (`src/scripts/createIndexes.js`) uses the raw MongoDB driver via `getDB()` (`mongoose.connection.db`) to idempotently create all required indexes and verify the unique `users.email` index:
+   - `users`: unique `email`, `username`, `role`, `createdAt` desc
+   - `vendors`: `createdAt` desc, `region`, `firmName`, `area`, text search (`firmName`, `area`, `region`)
+   - `products`: `vendorId+category`, `vendorId+isAvailable`, `vendorId+createdAt` desc, `createdAt` desc, text search (`productName`, `description`)
+   - `orders`: `user+createdAt`, `restaurant+status`, `status`, `paymentStatus`, `paymentMethod+createdAt`, `createdAt`, partial `razorpayOrderId`, `items.productId+status`, `address.phone`, unique partial `user+idempotencyKey`
+   - `loginlockouts`: unique `keyHash`, TTL `expiresAt` (`expireAfterSeconds: 0` for 900 s lockouts)
+   -> Logs `✅ Indexes created/verified`
+3. `seedAdmin()` (`src/seed/seedAdmin.js`) idempotently creates the admin user from `ADMIN_EMAIL`, `ADMIN_PASSWORD` (min 6 chars), and `ADMIN_NAME`, or promotes an existing user if their role is not yet `admin` -> Logs `✅ Admin user seeded/verified`
+4. Wrapped in a non-fatal `try/catch` (`⚠️ Startup setup warning (non-fatal): ...`) so transient warnings never block the web server from starting.
 
-```bash
-npm run db:indexes
-```
-
-Why this is mandatory:
-- **Word-level text search (`?search=biryani`)** on vendors and products uses MongoDB `$text` indexes (`vendor_text_search`, `product_text_search`) and will fail without them.
-- **Duplicate-email protection** depends on the unique index on `User.email` (explicitly verified by the script).
-- **Automatic lockout cleanup** depends on the TTL index on `LoginLockout.expiresAt` (`expireAfterSeconds: 0`).
-- **Low Atlas M0 CPU/ops** depends on compound filter/sort indexes across `Product`, `Order`, `Vendor`, and `User`.
+`npm run db:indexes` and `npm run seed:admin` remain available as manual CLI commands whenever needed.
 
 ---
 
@@ -196,7 +185,7 @@ npm run db:cleanup-cancelled -- --days=60
 
 ### MongoDB Atlas M0 (Free Tier)
 - **512 MB** storage limit and **500** max cluster connections.
-- **Connection pool**: Tuned to `maxPoolSize: 5`, `minPoolSize: 0`, `serverSelectionTimeoutMS: 10000`, `socketTimeoutMS: 30000`.
+- **Connection pool**: Tuned to `maxPoolSize: 5`, `minPoolSize: 0`, `serverSelectionTimeoutMS: 10000`, `socketTimeoutMS: 30000` (`autoIndex: false` in production; indexes managed cleanly by `createIndexes.js`).
 - **Lean & bounded queries**: Read endpoints use `.lean()` and `.select()` projections; list endpoints enforce a hard max limit of `50` (default `20`; public menu default `50`).
 - **Dashboard stats**: Computed via a single `$facet` aggregation and cached in memory for **45 seconds**, immediately invalidated on any order/payment/webhook change.
 - **Lockout collection**: Small documents auto-purged by MongoDB TTL index (`expiresAt`).
@@ -321,12 +310,11 @@ Do **not** add a temporary debug endpoint. Verify directly via **Render Dashboar
 2. **Render Web Service**:
    - Connect your GitHub repository directly at the repo root (no subdirectory needed).
    - Configure: **Runtime**: `Node` (18+), **Build Command**: `npm install`, **Start Command**: `npm start`, **Health Check Path**: `/health`.
-   - Set all required environment variables (`NODE_ENV=production`, `MONGO_URI`, `JWT_SECRET` >= 32 chars, `JWT_EXPIRES_IN=1d`, `ADMIN_JWT_EXPIRES_IN=8h`, exact `CLIENT_URL` and `ADMIN_URL` with no trailing slash, `RAZORPAY_*`, `CLOUDINARY_*`, `ADMIN_*`, optional `TURNSTILE_SECRET`).
-3. **Run One-Time Post-Deploy Commands** (via Render Shell or locally against Atlas `MONGO_URI`):
-   ```bash
-   npm run db:indexes
-   npm run seed:admin
-   ```
+   - Set all required environment variables (`NODE_ENV=production`, `MONGO_URI`, `JWT_SECRET` >= 32 chars, `JWT_EXPIRES_IN=1d`, `ADMIN_JWT_EXPIRES_IN=8h`, exact `CLIENT_URL` and `ADMIN_URL` with no trailing slash, `RAZORPAY_*`, `CLOUDINARY_*`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME`, optional `TURNSTILE_SECRET`).
+3. **Automatic Index & Admin Setup**:
+   - On startup with `NODE_ENV=production`, `npm start` automatically runs index creation (`createIndexes.js`) and admin seeding (`seedAdmin.js`)—no manual Render Shell commands needed.
+   - Check Render **Logs** after deploy to confirm:
+     `🔧 Running production startup setup...` -> `✅ Indexes created/verified` -> `✅ Admin user seeded/verified`.
 4. **Configure Razorpay Webhook**:
    - Point `https://<your-render-service>.onrender.com/api/payment/webhook` to `payment.captured` and `payment.failed` with `RAZORPAY_WEBHOOK_SECRET`.
 5. **Configure UptimeRobot**:
