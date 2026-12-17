@@ -8,6 +8,21 @@ async function startServer() {
   validateStartupEnv();
   await connectDB();
 
+  if (env.nodeEnv === 'production') {
+    try {
+      const syncAllIndexes = require('./scripts/createIndexes');
+      const { seedAdmin } = require('./seed/seedAdmin');
+
+      console.log('🔧 Running production startup setup...');
+      await syncAllIndexes();
+      console.log('✅ Indexes created/verified');
+      await seedAdmin();
+      console.log('✅ Admin user seeded/verified');
+    } catch (err) {
+      console.error('⚠️ Startup setup warning (non-fatal):', err.message);
+    }
+  }
+
   const server = http.createServer(app);
   initRealtime(server);
 

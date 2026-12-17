@@ -27,12 +27,20 @@ async function connectDB(uri = env.mongoUri) {
   return conn;
 }
 
+function getDB() {
+  if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
+    throw new Error('MongoDB connection is not initialized.');
+  }
+  return mongoose.connection.db;
+}
+
 async function disconnectDB() {
   await mongoose.disconnect();
 }
 
 module.exports = {
   connectDB,
+  getDB,
   disconnectDB,
   ATLAS_M0_POOL_OPTIONS,
 };
