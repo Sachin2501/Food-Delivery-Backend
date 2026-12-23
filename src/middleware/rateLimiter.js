@@ -63,6 +63,14 @@ const loginRateLimiter = createLimiter({
   message: 'Too many login attempts. Please try again after 15 minutes.',
 });
 
+// Forgot/reset password endpoints: max 5 per 15 min per IP
+const passwordResetRateLimiter = createLimiter({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 5,
+  fallbackRetrySeconds: 900,
+  message: 'Too many password reset requests. Please try again after 15 minutes.',
+});
+
 // POST /api/orders: max 10 per hour per authenticated user
 const orderRateLimiter = createLimiter({
   windowMs: 60 * 60 * 1000, // 1 hour
@@ -97,6 +105,7 @@ module.exports = {
   registerHourlyLimiter,
   registerDailyLimiter,
   loginRateLimiter,
+  passwordResetRateLimiter,
   orderRateLimiter,
   adminUploadRateLimiter,
   apiRateLimiter,

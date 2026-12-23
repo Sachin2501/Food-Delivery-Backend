@@ -8,7 +8,7 @@ Render-ready **Node.js 18+ / Express / MongoDB Atlas M0 (Mongoose) / Socket.IO**
 - **Runtime & Framework**: Node.js 18+, Express 4 (CommonJS `.js`)
 - **Database**: MongoDB Atlas M0 (`food_delivery_v2`) via Mongoose (`maxPoolSize: 5`, `autoIndex: false` in production) + raw MongoDB driver (`getDB()`) for automatic production index synchronization
 - **Realtime**: Socket.IO 4 on the same HTTP server (`websocket` transport only, ID-only payloads, no change streams)
-- **Auth & Security**: JWT (`jsonwebtoken`), `bcryptjs`, `helmet`, strict `cors`, `express-rate-limit`, MongoDB TTL lockout (`LoginLockout`), `express-mongo-sanitize`, `joi`, `compression`, `morgan`, upload magic-byte checks, optional Cloudflare Turnstile
+- **Auth & Security**: JWT (`jsonwebtoken`, HS256 pinned + `tokenVersion` revocation), `bcryptjs`, `helmet`, strict `cors`, `express-rate-limit`, MongoDB TTL lockout (`LoginLockout`), `express-mongo-sanitize`, `joi`, `compression`, `morgan`, upload magic-byte checks, optional Cloudflare Turnstile
 - **Uploads & Payments**: `multer` (memory storage only) + `cloudinary` (1200 px max, `q_auto`, `f_auto`, auto-cleanup on replace/delete), `razorpay` (HMAC-SHA256 verification & raw-body webhooks)
 
 ---
@@ -36,13 +36,13 @@ Render-ready **Node.js 18+ / Express / MongoDB Atlas M0 (Mongoose) / Socket.IO**
     │   └── razorpay.js          # Razorpay client factory
     ├── controllers/
     │   ├── adminController.js   # Dashboard $facet stats (cached 45s), payments, users
-    │   ├── authController.js    # Register/login, Turnstile, email+IP lockout, tokens
+    │   ├── authController.js    # Register/login, change-password, Turnstile, lockout, tokens
     │   ├── orderController.js   # Server-priced orders, status lifecycle, refunds
     │   ├── paymentController.js # Razorpay verify, retry, raw-body webhooks
     │   ├── productController.js # Public menu & admin product CRUD + text search
     │   └── vendorController.js  # Public & admin vendor CRUD + text search
     ├── middleware/
-    │   ├── auth.js              # JWT verify + DB role re-check
+    │   ├── auth.js              # HS256 JWT verify, tokenVersion check, adminOnly & adminTokenOnly
     │   ├── cacheControl.js      # Addendum B Cache-Control headers
     │   ├── errorHandler.js      # Safe error formatting (no body logs / prod stacks)
     │   ├── idempotency.js       # Order Idempotency-Key deduplication
@@ -53,10 +53,10 @@ Render-ready **Node.js 18+ / Express / MongoDB Atlas M0 (Mongoose) / Socket.IO**
     │   ├── LoginLockout.js      # Email+IP SHA-256 lockout records with TTL index
     │   ├── Order.js             # Orders + compound/partial indexes
     │   ├── Product.js           # Menu items + compound & $text search indexes
-    │   ├── User.js              # Users + unique email index
+    │   ├── User.js              # Users + unique email, hidden tokenVersion & passwordChangedAt
     │   └── Vendor.js            # Restaurants + $text search & sort indexes
     ├── realtime/
-    │   └── index.js             # Socket.IO server, room auth, caps & ID-only emitters
+    │   └── index.js             # Socket.IO server, room/tokenVersion auth, user disconnect & emitters
     ├── routes/
     │   ├── authRoutes.js
     │   ├── orderRoutes.js
@@ -73,6 +73,7 @@ Render-ready **Node.js 18+ / Express / MongoDB Atlas M0 (Mongoose) / Socket.IO**
     └── utils/
         ├── apiResponse.js       # Unified response envelope & pagination helpers
         ├── asyncHandler.js      # Async Express error wrapper
+        ├── email.js             # Zero-dependency Brevo / Resend HTTP API email helper
         ├── loginLockout.js      # Email+IP lockout counter & hash helpers
         ├── orderPricing.js      # Server-side subtotal, delivery fee & GST math
         └── statsCache.js        # 45 s in-memory dashboard stats cache
@@ -103,7 +104,13 @@ Configure `.env` locally (never commit `.env`; `.env.example` is also excluded v
 | `ADMIN_EMAIL` | Seeded admin login email (used by auto-seed in production & `npm run seed:admin`) |
 | `ADMIN_PASSWORD` | Seeded admin password (min 6 chars required; 8+ recommended) |
 | `ADMIN_NAME` | Seeded admin display name (used by auto-seed in production & `npm run seed:admin`) |
-| `TURNSTILE_SECRET` | *(Optional)* Cloudflare Turnstile secret key for server-side registration verification |
+| `EMAIL_PROVIDER` | *(Optional)* Email provider for password resets (`brevo` default, or `resend`) |
+| `EMAIL_API_KEY` | *(Optional)* API key for your configured email provider (Brevo or Resend) |
+| `EMAIL_FROM` | *(Optional)* Verified sender email address (e.g. `noreply@yourdomain.com`) |
+| `EMAIL_FROM_NAME` | *(Optional)* Sender display name (default `Food Delivery`) |
+| `PASSWORD_RESET_TOKEN_TTL_MIN` | *(Optional)* Password reset token lifetime in minutes (default `15`, clamped `5`–`60`) |
+| `TURNSTILE_SECRET` | *(Optional)* Cloudflare Turnstile secret key for server-side registration & forgot-password verification |
+| `CANCELLED_RETENTION_DAYS` | *(Optional)* Default retention window for `npm run db:cleanup-cancelled` (default `90`, min `7`) |
 
 ### Notes on `TURNSTILE_SECRET` & `ADMIN_JWT_EXPIRES_IN`
 - **`TURNSTILE_SECRET` (optional)**: When unset or empty, registration works without `turnstileToken` (fully backwards-compatible with existing clients). When set, `POST /api/auth/register` requires a valid `turnstileToken` and verifies it against Cloudflare's `siteverify` API. Pair it with `VITE_TURNSTILE_SITE_KEY` on the customer frontend.
@@ -143,7 +150,7 @@ When `NODE_ENV=production`, `src/server.js` automatically runs database setup ri
 Startup sequence and logs:
 1. `🔧 Running production startup setup...`
 2. `syncAllIndexes()` (`src/scripts/createIndexes.js`) uses the raw MongoDB driver via `getDB()` (`mongoose.connection.db`) to idempotently create all required indexes and verify the unique `users.email` index:
-   - `users`: unique `email`, `username`, `role`, `createdAt` desc
+   - `users`: unique `email`, `username`, `role`, `createdAt` desc, partial `passwordResetTokenHash`
    - `vendors`: `createdAt` desc, `region`, `firmName`, `area`, text search (`firmName`, `area`, `region`)
    - `products`: `vendorId+category`, `vendorId+isAvailable`, `vendorId+createdAt` desc, `createdAt` desc, text search (`productName`, `description`)
    - `orders`: `user+createdAt`, `restaurant+status`, `status`, `paymentStatus`, `paymentMethod+createdAt`, `createdAt`, partial `razorpayOrderId`, `items.productId+status`, `address.phone`, unique partial `user+idempotencyKey`
@@ -211,6 +218,7 @@ Every `429 Too Many Requests` response includes a **`Retry-After`** header (in s
 | `POST /api/auth/register` | 5 / hour **and** 20 / day | Client IP | `429` + `Retry-After` |
 | `POST /api/auth/login` & `POST /api/admin/auth/login` | 10 / 15 min | Client IP | `429` + `Retry-After` |
 | `POST /api/auth/change-password` & `POST /api/admin/change-password` | 10 / 15 min *(shared login limiter)* | Client IP | `429` + `Retry-After` |
+| `POST /api/auth/forgot-password`, `reset-password` & `/api/admin/forgot-password`, `reset-password` | 5 / 15 min | Client IP | `429` + `Retry-After` |
 | Failed login lockout *(customer & admin login / change-password)* | 5 failed attempts / 15 min -> **15 min lockout** | SHA-256 hash of `normalizedEmail \| clientIp` (Mongo `LoginLockout` + TTL) | `429` + `Retry-After` + `"Too many failed attempts. Please try again in 15 minutes."` (same for existing & non-existing emails) |
 | `POST /api/orders` | 10 / hour | Authenticated User ID | `429` + `Retry-After` |
 | Admin uploads (`POST/PUT /api/admin/vendors`, `/api/admin/products`) | 30 / hour | Authenticated Admin ID | `429` + `Retry-After` |
@@ -220,6 +228,26 @@ Additional hardening:
 - **Session invalidation on password change**: `POST /api/auth/change-password` and `POST /api/admin/change-password` verify the current password, enforce 8–72 UTF-8 bytes + common-password/email/reuse checks, increment `User.tokenVersion` (plus record `passwordChangedAt`), immediately disconnect active Socket.IO sessions for that user, and issue a fresh HS256-pinned JWT. All previously issued JWTs fail immediately with `401`.
 - **Registration checks**: Optional `hp` honeypot (must be empty), optional `formTs` (>= 2 s elapsed), optional Cloudflare Turnstile (`TURNSTILE_SECRET`), password min 8 chars + common-password blocklist (`src/config/commonPasswords.json`), disposable-email blocklist (`src/config/disposableDomains.json`), email lowercase+trim normalization.
 - **Payloads**: Hard `100kb` JSON/URL-encoded body limit, `express-mongo-sanitize`, `helmet`, strict CORS (`CLIENT_URL`, `ADMIN_URL`; localhost only in non-production), no request body logging, no stack traces in production.
+
+---
+
+## Password Management & Session Invalidation
+
+| Endpoint | Auth | Body | Success Response (`200`) |
+|---|---|---|---|
+| `POST /api/auth/forgot-password` | Public (`passwordResetRateLimiter`) | `{ email, hp?, formTs?, turnstileToken? }` | `{}` with generic message (always `200`, never leaks email existence) |
+| `POST /api/auth/reset-password` | Public (`passwordResetRateLimiter`) | `{ token, newPassword }` | `{}` (forces fresh login; revokes all existing sessions) |
+| `POST /api/admin/forgot-password` | Public (`passwordResetRateLimiter`) | `{ email, hp?, formTs?, turnstileToken? }` | `{}` with generic message (only sends email if account has `role: "admin"`) |
+| `POST /api/admin/reset-password` | Public (`passwordResetRateLimiter`) | `{ token, newPassword }` | `{}` (only resets `role: "admin"` accounts; generic `400` otherwise) |
+| `POST /api/auth/change-password` | Bearer JWT (`protect`) | `{ currentPassword, newPassword }` | `{ token, user }` (keeps `ADMIN_JWT_EXPIRES_IN` if called by an admin) |
+| `POST /api/admin/change-password` | Bearer JWT (`protect` + `adminTokenOnly`: requires both JWT `role: "admin"` and live DB `role: "admin"`, generic `401` on mismatch) | `{ currentPassword, newPassword }` | `{ token, admin }` |
+
+Behavior & validation:
+- Reset tokens are 32 random bytes (`64` hex chars), stored only as SHA-256 hashes (`User.passwordResetTokenHash`), expire after `PASSWORD_RESET_TOKEN_TTL_MIN` (default `15` min), and are atomically cleared on first use so concurrent replays cannot reuse a token.
+- Reset links point strictly to `${CLIENT_URL}/reset-password?token=...` (customer) or `${ADMIN_URL}/reset-password?token=...` (admin) and are sent via Brevo (default) or Resend HTTP API (`EMAIL_PROVIDER`, `EMAIL_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME`) with zero extra npm dependencies.
+- Change-password shares `loginRateLimiter` (10 req / 15 min per IP) and MongoDB `LoginLockout` (5 failed attempts / 15 min -> 15 min lockout per email+IP), always runs `bcrypt.compare` (dummy hash if account/hash is missing), and returns generic `401 "Invalid email or password"` on wrong credentials or non-admin access (no `403` leak).
+- `newPassword` must be `8`–`128` chars, `<= 72` UTF-8 bytes, different from `currentPassword` (on change), not in `src/config/commonPasswords.json`, and not equal to the user's email.
+- Both change-password and reset-password atomically update `passwordHash`, set `passwordChangedAt`, increment `tokenVersion`, clear any active lockout (on success), and immediately disconnect active Socket.IO sessions for that user (`disconnectUserSockets`). All previously issued JWTs fail immediately with `401`.
 
 ---
 
@@ -241,8 +269,8 @@ Socket.IO runs on the **same HTTP server** (no extra Render service, no MongoDB 
 | Room | Who Joins | Verification |
 |---|---|---|
 | `catalog` | Everyone (anonymous, customer, admin) | No token required |
-| `user:<userId>` | Logged-in customer (`role: "user"`) | JWT verified + user re-read from MongoDB; own ID only |
-| `admin` | Logged-in admin (`role: "admin"`) | JWT verified + `role === "admin"` re-checked in MongoDB |
+| `user:<userId>` | Logged-in customer (`role: "user"`) | HS256 JWT + `tokenVersion` verified + user re-read from MongoDB; own ID only |
+| `admin` | Logged-in admin (`role: "admin"`) | HS256 JWT + `tokenVersion` verified + `role === "admin"` re-checked in MongoDB |
 
 ### Events (ID-Only Payloads)
 | Event | Payload | Rooms | Trigger |

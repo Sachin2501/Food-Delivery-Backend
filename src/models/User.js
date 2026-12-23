@@ -39,6 +39,16 @@ const userSchema = new mongoose.Schema(
       default: null,
       select: false,
     },
+    passwordResetTokenHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    passwordResetExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
     createdAt: {
       type: Date,
       default: Date.now,
@@ -51,6 +61,8 @@ const userSchema = new mongoose.Schema(
         delete ret.passwordHash;
         delete ret.tokenVersion;
         delete ret.passwordChangedAt;
+        delete ret.passwordResetTokenHash;
+        delete ret.passwordResetExpiresAt;
         return ret;
       },
     },
@@ -59,6 +71,8 @@ const userSchema = new mongoose.Schema(
         delete ret.passwordHash;
         delete ret.tokenVersion;
         delete ret.passwordChangedAt;
+        delete ret.passwordResetTokenHash;
+        delete ret.passwordResetExpiresAt;
         return ret;
       },
     },

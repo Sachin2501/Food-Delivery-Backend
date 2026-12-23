@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const Joi = require('joi');
@@ -11,12 +12,16 @@ const {
   recordFailedLoginAttempt,
   clearFailedLoginAttempts,
 } = require('../utils/loginLockout');
+const { sendPasswordResetEmail } = require('../utils/email');
 const { disconnectUserSockets } = require('../realtime');
 const asyncHandler = require('../utils/asyncHandler');
 
 const MIN_FORM_FILL_MS = 2000;
 const MAX_FUTURE_CLOCK_SKEW_MS = 5000;
 const INVALID_CREDENTIALS_MESSAGE = 'Invalid email or password';
+const FORGOT_PASSWORD_MESSAGE =
+  'If an account with that email exists, a password reset link has been sent.';
+const INVALID_RESET_TOKEN_MESSAGE = 'Invalid or expired password reset token.';
 const LOCKED_ACCOUNT_MESSAGE =
   'Too many failed attempts. Please try again in 15 minutes.';
 
@@ -62,6 +67,42 @@ const loginSchema = Joi.object({
 
 const changePasswordSchema = Joi.object({
   currentPassword: Joi.string().min(1).max(128).required(),
+  newPassword: Joi.string()
+    .min(8)
+    .max(128)
+    .custom((value, helpers) => {
+      if (Buffer.byteLength(value, 'utf8') > 72) {
+        return helpers.error('string.maxBytes');
+      }
+      return value;
+    }, 'bcrypt 72-byte limit')
+    .required()
+    .messages({
+      'string.min': 'Password must be at least 8 characters long',
+      'string.maxBytes': 'Password must not exceed 72 bytes',
+    }),
+});
+
+const forgotPasswordSchema = Joi.object({
+  email: Joi.string()
+    .trim()
+    .lowercase()
+    .email({ tlds: { allow: false } })
+    .max(254)
+    .required(),
+  hp: Joi.string().allow('').max(200).optional(),
+  formTs: Joi.number().optional(),
+  turnstileToken: Joi.string().trim().allow('').max(2048).optional(),
+});
+
+const resetPasswordSchema = Joi.object({
+  token: Joi.string()
+    .trim()
+    .pattern(/^[a-f0-9]{64}$/i)
+    .required()
+    .messages({
+      'string.pattern.base': 'Invalid or expired password reset token.',
+    }),
   newPassword: Joi.string()
     .min(8)
     .max(128)
@@ -469,10 +510,193 @@ const adminChangePassword = asyncHandler(async (req, res) =>
   })
 );
 
+function hashResetToken(rawToken) {
+  return crypto
+    .createHash('sha256')
+    .update(String(rawToken || '').trim().toLowerCase())
+    .digest('hex');
+}
+
+async function handleForgotPassword({ req, res, requireAdmin, resetBaseUrl }) {
+  const { email, hp, formTs, turnstileToken } = req.body;
+
+  // 1. Honeypot check: return generic success message without leaking behavior
+  if (typeof hp === 'string' && hp.trim().length > 0) {
+    return sendSuccess(res, {}, FORGOT_PASSWORD_MESSAGE, 200);
+  }
+
+  // 2. Minimum form fill time check (>= 2 seconds) when formTs is supplied
+  if (formTs !== undefined && formTs !== null) {
+    const elapsedMs = Date.now() - Number(formTs);
+    if (
+      !Number.isFinite(elapsedMs) ||
+      elapsedMs < MIN_FORM_FILL_MS ||
+      Number(formTs) > Date.now() + MAX_FUTURE_CLOCK_SKEW_MS
+    ) {
+      throw new AppError(
+        'Please wait a moment before submitting the request.',
+        400,
+        [{ field: 'formTs', message: 'Form submitted too quickly' }]
+      );
+    }
+  }
+
+  // 3. Optional Cloudflare Turnstile verification (active only when TURNSTILE_SECRET is set)
+  await verifyTurnstileToken(turnstileToken, req.ip);
+
+  const normalizedEmail = normalizeEmail(email);
+  const user = await User.findOne({ email: normalizedEmail })
+    .select('_id email role')
+    .lean();
+
+  // Always return the exact same 200 message for unknown emails or non-admin accounts
+  if (!user || (requireAdmin && user.role !== 'admin')) {
+    return sendSuccess(res, {}, FORGOT_PASSWORD_MESSAGE, 200);
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashResetToken(rawToken);
+  const ttlMinutes = env.passwordResetTtlMinutes || 15;
+  const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
+
+  await User.findByIdAndUpdate(user._id, {
+    $set: {
+      passwordResetTokenHash: tokenHash,
+      passwordResetExpiresAt: expiresAt,
+    },
+  });
+
+  try {
+    await sendPasswordResetEmail({
+      to: user.email,
+      resetBaseUrl,
+      rawToken,
+      expiresInMinutes: ttlMinutes,
+      isAdmin: requireAdmin,
+    });
+  } catch (err) {
+    if (env.nodeEnv !== 'test') {
+      console.error(
+        '[WARN] Failed to send password reset email:',
+        err && err.message ? err.message : 'Unknown error'
+      );
+    }
+  }
+
+  return sendSuccess(res, {}, FORGOT_PASSWORD_MESSAGE, 200);
+}
+
+async function handleResetPassword({ req, res, requireAdmin }) {
+  const { token, newPassword } = req.body;
+  const tokenHash = hashResetToken(token);
+  const now = new Date();
+
+  const user = await User.findOne({
+    passwordResetTokenHash: tokenHash,
+    passwordResetExpiresAt: { $gt: now },
+  })
+    .select('_id email role')
+    .lean();
+
+  if (!user || (requireAdmin && user.role !== 'admin')) {
+    throw new AppError(INVALID_RESET_TOKEN_MESSAGE, 400);
+  }
+
+  const normalizedEmail = normalizeEmail(user.email);
+
+  if (isCommonPassword(newPassword)) {
+    throw new AppError('Please choose a stronger password.', 400, [
+      { field: 'newPassword', message: 'This password is too common' },
+    ]);
+  }
+
+  if (newPassword.trim().toLowerCase() === normalizedEmail) {
+    throw new AppError('Please choose a stronger password.', 400, [
+      { field: 'newPassword', message: 'Password cannot match your email address' },
+    ]);
+  }
+
+  const newPasswordHash = await bcrypt.hash(newPassword, 10);
+
+  // Atomically verify & consume the reset token so concurrent replays cannot reuse it
+  const updatedUser = await User.findOneAndUpdate(
+    {
+      _id: user._id,
+      passwordResetTokenHash: tokenHash,
+      passwordResetExpiresAt: { $gt: new Date() },
+      ...(requireAdmin ? { role: 'admin' } : {}),
+    },
+    {
+      $set: {
+        passwordHash: newPasswordHash,
+        passwordChangedAt: new Date(),
+        passwordResetTokenHash: null,
+        passwordResetExpiresAt: null,
+      },
+      $inc: {
+        tokenVersion: 1,
+      },
+    },
+    { new: true }
+  )
+    .select('_id email role')
+    .lean();
+
+  if (!updatedUser) {
+    throw new AppError(INVALID_RESET_TOKEN_MESSAGE, 400);
+  }
+
+  await clearFailedLoginAttempts(normalizedEmail, req.ip);
+  disconnectUserSockets(updatedUser._id);
+
+  return sendSuccess(
+    res,
+    {},
+    'Password reset successful. Please log in with your new password.',
+    200
+  );
+}
+
+const forgotPassword = asyncHandler(async (req, res) =>
+  handleForgotPassword({
+    req,
+    res,
+    requireAdmin: false,
+    resetBaseUrl: env.clientUrl,
+  })
+);
+
+const adminForgotPassword = asyncHandler(async (req, res) =>
+  handleForgotPassword({
+    req,
+    res,
+    requireAdmin: true,
+    resetBaseUrl: env.adminUrl,
+  })
+);
+
+const resetPassword = asyncHandler(async (req, res) =>
+  handleResetPassword({
+    req,
+    res,
+    requireAdmin: false,
+  })
+);
+
+const adminResetPassword = asyncHandler(async (req, res) =>
+  handleResetPassword({
+    req,
+    res,
+    requireAdmin: true,
+  })
+);
+
 module.exports = {
   registerSchema,
   loginSchema,
   changePasswordSchema,
+  forgotPasswordSchema,
+  resetPasswordSchema,
   register,
   login,
   getMe,
@@ -480,4 +704,8 @@ module.exports = {
   getAdminMe,
   changePassword,
   adminChangePassword,
+  forgotPassword,
+  adminForgotPassword,
+  resetPassword,
+  adminResetPassword,
 };

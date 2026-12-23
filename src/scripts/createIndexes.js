@@ -8,6 +8,13 @@ const INDEX_SPECS = [
       { key: { username: 1 }, options: { name: 'username_1' } },
       { key: { role: 1 }, options: { name: 'role_1' } },
       { key: { createdAt: -1 }, options: { name: 'createdAt_-1' } },
+      {
+        key: { passwordResetTokenHash: 1 },
+        options: {
+          name: 'passwordResetTokenHash_1',
+          partialFilterExpression: { passwordResetTokenHash: { $type: 'string' } },
+        },
+      },
     ],
   },
   {

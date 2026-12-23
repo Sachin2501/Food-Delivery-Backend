@@ -31,6 +31,21 @@ const env = {
     password: process.env.ADMIN_PASSWORD || '',
     name: process.env.ADMIN_NAME || '',
   },
+  email: {
+    provider: (process.env.EMAIL_PROVIDER || 'brevo').trim().toLowerCase(),
+    apiKey: process.env.EMAIL_API_KEY || process.env.RESEND_API_KEY || '',
+    from: (process.env.EMAIL_FROM || '').trim(),
+    fromName: (process.env.EMAIL_FROM_NAME || 'Food Delivery')
+      .replace(/[\r\n<>"]/g, '')
+      .trim(),
+  },
+  passwordResetTtlMinutes: (() => {
+    const parsed = Number(process.env.PASSWORD_RESET_TOKEN_TTL_MIN);
+    if (!Number.isFinite(parsed) || parsed < 5 || parsed > 60) {
+      return 15;
+    }
+    return Math.floor(parsed);
+  })(),
 };
 
 function validateJwtSecret(secret, nodeEnv) {
@@ -78,6 +93,19 @@ function validateStartupEnv(config = env) {
   if (!config.razorpay.webhookSecret) {
     console.warn(
       '[WARN] RAZORPAY_WEBHOOK_SECRET is not configured. Razorpay webhook verification will fail until it is set.'
+    );
+  }
+
+  if (!config.email.apiKey || !config.email.from) {
+    console.warn(
+      '[WARN] EMAIL_API_KEY or EMAIL_FROM is not configured. Server will start, but forgot-password emails will not be sent until both are set.'
+    );
+  } else if (
+    config.email.provider !== 'brevo' &&
+    config.email.provider !== 'resend'
+  ) {
+    console.warn(
+      `[WARN] Unsupported EMAIL_PROVIDER "${config.email.provider}". Use "brevo" or "resend".`
     );
   }
 }
