@@ -29,6 +29,16 @@ const userSchema = new mongoose.Schema(
       enum: USER_ROLES,
       default: 'user',
     },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
+    passwordChangedAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
     createdAt: {
       type: Date,
       default: Date.now,
@@ -39,12 +49,16 @@ const userSchema = new mongoose.Schema(
     toJSON: {
       transform(_doc, ret) {
         delete ret.passwordHash;
+        delete ret.tokenVersion;
+        delete ret.passwordChangedAt;
         return ret;
       },
     },
     toObject: {
       transform(_doc, ret) {
         delete ret.passwordHash;
+        delete ret.tokenVersion;
+        delete ret.passwordChangedAt;
         return ret;
       },
     },

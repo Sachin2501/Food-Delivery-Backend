@@ -18,7 +18,7 @@ const protect = asyncHandler(async (req, _res, next) => {
 
   let decoded;
   try {
-    decoded = jwt.verify(token, env.jwtSecret);
+    decoded = jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] });
   } catch (err) {
     if (err.name === 'TokenExpiredError') {
       throw new AppError('Session expired. Please log in again.', 401);
@@ -26,15 +26,22 @@ const protect = asyncHandler(async (req, _res, next) => {
     throw new AppError('Invalid authentication token.', 401);
   }
 
-  // Always re-read user & role from DB using a minimal lean projection
+  // Always re-read user, role & tokenVersion from DB using a minimal lean projection
   const user = await User.findById(decoded.id)
-    .select('_id username email role')
+    .select('_id username email role +tokenVersion')
     .lean();
   if (!user) {
     throw new AppError('User account no longer exists.', 401);
   }
 
+  const currentVersion = Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0;
+  const tokenVersion = Number.isInteger(decoded.tv) ? decoded.tv : 0;
+  if (tokenVersion !== currentVersion) {
+    throw new AppError('Session expired. Please log in again.', 401);
+  }
+
   req.user = user;
+  req.authTokenPayload = decoded;
   next();
 });
 
@@ -50,7 +57,22 @@ function adminOnly(req, _res, next) {
   return next();
 }
 
+// Generic 401 check requiring both JWT role and live DB role to be "admin" (no 403 leak)
+function adminTokenOnly(req, _res, next) {
+  if (
+    !req.user ||
+    req.user.role !== 'admin' ||
+    !req.authTokenPayload ||
+    req.authTokenPayload.role !== 'admin'
+  ) {
+    return next(new AppError('Invalid email or password', 401));
+  }
+
+  return next();
+}
+
 module.exports = {
   protect,
   adminOnly,
+  adminTokenOnly,
 };

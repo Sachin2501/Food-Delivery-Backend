@@ -210,12 +210,14 @@ Every `429 Too Many Requests` response includes a **`Retry-After`** header (in s
 | Global `/api/*` *(excl. `/health` & `/api/payment/webhook`)* | 300 req / 15 min | Client IP | `429` + `Retry-After` |
 | `POST /api/auth/register` | 5 / hour **and** 20 / day | Client IP | `429` + `Retry-After` |
 | `POST /api/auth/login` & `POST /api/admin/auth/login` | 10 / 15 min | Client IP | `429` + `Retry-After` |
-| Failed login lockout *(customer & admin login)* | 5 failed attempts / 15 min -> **15 min lockout** | SHA-256 hash of `normalizedEmail \| clientIp` (Mongo `LoginLockout` + TTL) | `429` + `Retry-After` + `"Too many failed attempts. Please try again in 15 minutes."` (same for existing & non-existing emails) |
+| `POST /api/auth/change-password` & `POST /api/admin/change-password` | 10 / 15 min *(shared login limiter)* | Client IP | `429` + `Retry-After` |
+| Failed login lockout *(customer & admin login / change-password)* | 5 failed attempts / 15 min -> **15 min lockout** | SHA-256 hash of `normalizedEmail \| clientIp` (Mongo `LoginLockout` + TTL) | `429` + `Retry-After` + `"Too many failed attempts. Please try again in 15 minutes."` (same for existing & non-existing emails) |
 | `POST /api/orders` | 10 / hour | Authenticated User ID | `429` + `Retry-After` |
 | Admin uploads (`POST/PUT /api/admin/vendors`, `/api/admin/products`) | 30 / hour | Authenticated Admin ID | `429` + `Retry-After` |
 
 Additional hardening:
-- **Constant-time login**: `bcrypt.compare` always runs (using a dummy hash for unknown emails); `/api/admin/auth/login` returns generic `401 "Invalid email or password"` for both wrong passwords and non-admin accounts (no `403` account-existence leak).
+- **Constant-time login & password change**: `bcrypt.compare` always runs (using a dummy hash for unknown/missing accounts); `/api/admin/auth/login` and `/api/admin/change-password` return generic `401 "Invalid email or password"` for wrong passwords and non-admin accounts (no `403` account-existence/role leak).
+- **Session invalidation on password change**: `POST /api/auth/change-password` and `POST /api/admin/change-password` verify the current password, enforce 8–72 UTF-8 bytes + common-password/email/reuse checks, increment `User.tokenVersion` (plus record `passwordChangedAt`), immediately disconnect active Socket.IO sessions for that user, and issue a fresh HS256-pinned JWT. All previously issued JWTs fail immediately with `401`.
 - **Registration checks**: Optional `hp` honeypot (must be empty), optional `formTs` (>= 2 s elapsed), optional Cloudflare Turnstile (`TURNSTILE_SECRET`), password min 8 chars + common-password blocklist (`src/config/commonPasswords.json`), disposable-email blocklist (`src/config/disposableDomains.json`), email lowercase+trim normalization.
 - **Payloads**: Hard `100kb` JSON/URL-encoded body limit, `express-mongo-sanitize`, `helmet`, strict CORS (`CLIENT_URL`, `ADMIN_URL`; localhost only in non-production), no request body logging, no stack traces in production.
 

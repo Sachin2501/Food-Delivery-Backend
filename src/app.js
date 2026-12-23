@@ -10,7 +10,13 @@ const { corsOriginValidator } = require('./config/cors');
 const { sendSuccess } = require('./utils/apiResponse');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const { defaultCacheControl } = require('./middleware/cacheControl');
-const { apiRateLimiter } = require('./middleware/rateLimiter');
+const { apiRateLimiter, loginRateLimiter } = require('./middleware/rateLimiter');
+const { protect, adminTokenOnly } = require('./middleware/auth');
+const { validate } = require('./middleware/validate');
+const {
+  changePasswordSchema,
+  adminChangePassword,
+} = require('./controllers/authController');
 const { handleWebhook } = require('./controllers/paymentController');
 
 const authRoutes = require('./routes/authRoutes');
@@ -95,6 +101,14 @@ app.use('/api/orders', orderRoutes);
 app.use('/api/payment', paymentRoutes);
 
 // Admin routes
+app.post(
+  '/api/admin/change-password',
+  loginRateLimiter,
+  protect,
+  adminTokenOnly,
+  validate(changePasswordSchema),
+  adminChangePassword
+);
 app.use('/api/admin/auth', adminAuthRoutes);
 app.use('/api/admin/dashboard', adminDashboardRoutes);
 app.use('/api/admin/vendors', adminVendorRoutes);

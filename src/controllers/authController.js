@@ -11,6 +11,7 @@ const {
   recordFailedLoginAttempt,
   clearFailedLoginAttempts,
 } = require('../utils/loginLockout');
+const { disconnectUserSockets } = require('../realtime');
 const asyncHandler = require('../utils/asyncHandler');
 
 const MIN_FORM_FILL_MS = 2000;
@@ -57,6 +58,24 @@ const loginSchema = Joi.object({
     .max(254)
     .required(),
   password: Joi.string().min(1).max(128).required(),
+});
+
+const changePasswordSchema = Joi.object({
+  currentPassword: Joi.string().min(1).max(128).required(),
+  newPassword: Joi.string()
+    .min(8)
+    .max(128)
+    .custom((value, helpers) => {
+      if (Buffer.byteLength(value, 'utf8') > 72) {
+        return helpers.error('string.maxBytes');
+      }
+      return value;
+    }, 'bcrypt 72-byte limit')
+    .required()
+    .messages({
+      'string.min': 'Password must be at least 8 characters long',
+      'string.maxBytes': 'Password must not exceed 72 bytes',
+    }),
 });
 
 function normalizeEmail(rawEmail) {
@@ -130,19 +149,23 @@ async function verifyTurnstileToken(token, remoteIp) {
   return true;
 }
 
+function getUserTokenVersion(user) {
+  return Number.isInteger(user && user.tokenVersion) ? user.tokenVersion : 0;
+}
+
 function signCustomerToken(user) {
   return jwt.sign(
-    { id: String(user._id), role: user.role },
+    { id: String(user._id), role: user.role, tv: getUserTokenVersion(user) },
     env.jwtSecret,
-    { expiresIn: env.jwtExpiresIn }
+    { expiresIn: env.jwtExpiresIn, algorithm: 'HS256' }
   );
 }
 
 function signAdminToken(user) {
   return jwt.sign(
-    { id: String(user._id), role: 'admin' },
+    { id: String(user._id), role: 'admin', tv: getUserTokenVersion(user) },
     env.jwtSecret,
-    { expiresIn: env.adminJwtExpiresIn }
+    { expiresIn: env.adminJwtExpiresIn, algorithm: 'HS256' }
   );
 }
 
@@ -246,7 +269,7 @@ async function authenticateCredentials({
   const [lockStatus, user] = await Promise.all([
     getEmailLockStatus(normalizedEmail, clientIp),
     User.findOne({ email: normalizedEmail })
-      .select('_id username email role +passwordHash')
+      .select('_id username email role +tokenVersion +passwordHash')
       .lean(),
   ]);
 
@@ -329,12 +352,132 @@ const getAdminMe = asyncHandler(async (req, res) => {
   return sendSuccess(res, { admin: formatAdmin(req.user) }, 'OK', 200);
 });
 
+async function handleChangePassword({
+  req,
+  res,
+  requireAdmin,
+  signToken,
+  formatAccount,
+  accountKey,
+}) {
+  const { currentPassword, newPassword } = req.body;
+  const userId = req.user && req.user._id;
+  const fallbackEmail = normalizeEmail(req.user && req.user.email);
+
+  const [lockStatus, user] = await Promise.all([
+    getEmailLockStatus(fallbackEmail, req.ip),
+    User.findById(userId)
+      .select('_id username email role +tokenVersion +passwordHash')
+      .lean(),
+  ]);
+
+  // Always execute bcrypt.compare (constant-time defense even when account/hash is missing)
+  const hashToCompare =
+    user && user.passwordHash ? user.passwordHash : DUMMY_PASSWORD_HASH;
+  const isPasswordMatch = await bcrypt.compare(currentPassword, hashToCompare);
+
+  const normalizedEmail = user ? normalizeEmail(user.email) : fallbackEmail;
+
+  if (lockStatus.isLocked) {
+    res.set('Retry-After', String(lockStatus.retryAfterSeconds));
+    return sendError(res, LOCKED_ACCOUNT_MESSAGE, 429, []);
+  }
+
+  const isAuthorizedRole = !requireAdmin || (user && user.role === 'admin');
+  if (!user || !isPasswordMatch || !isAuthorizedRole) {
+    await recordFailedLoginAttempt(normalizedEmail, req.ip);
+    throw new AppError(INVALID_CREDENTIALS_MESSAGE, 401);
+  }
+
+  if (newPassword === currentPassword) {
+    throw new AppError(
+      'New password must be different from your current password.',
+      400,
+      [{ field: 'newPassword', message: 'Must differ from current password' }]
+    );
+  }
+
+  if (isCommonPassword(newPassword)) {
+    throw new AppError('Please choose a stronger password.', 400, [
+      { field: 'newPassword', message: 'This password is too common' },
+    ]);
+  }
+
+  if (newPassword.trim().toLowerCase() === normalizedEmail) {
+    throw new AppError('Please choose a stronger password.', 400, [
+      { field: 'newPassword', message: 'Password cannot match your email address' },
+    ]);
+  }
+
+  const newPasswordHash = await bcrypt.hash(newPassword, 10);
+
+  const updatedUser = await User.findByIdAndUpdate(
+    user._id,
+    {
+      $set: {
+        passwordHash: newPasswordHash,
+        passwordChangedAt: new Date(),
+      },
+      $inc: {
+        tokenVersion: 1,
+      },
+    },
+    { new: true }
+  )
+    .select('_id username email role +tokenVersion')
+    .lean();
+
+  if (!updatedUser) {
+    throw new AppError(INVALID_CREDENTIALS_MESSAGE, 401);
+  }
+
+  await clearFailedLoginAttempts(normalizedEmail, req.ip);
+  disconnectUserSockets(updatedUser._id);
+
+  const token =
+    updatedUser.role === 'admin'
+      ? signAdminToken(updatedUser)
+      : signToken(updatedUser);
+
+  return sendSuccess(
+    res,
+    { token, [accountKey]: formatAccount(updatedUser) },
+    'Password changed successfully',
+    200
+  );
+}
+
+const changePassword = asyncHandler(async (req, res) =>
+  handleChangePassword({
+    req,
+    res,
+    requireAdmin: false,
+    signToken: signCustomerToken,
+    formatAccount: formatUser,
+    accountKey: 'user',
+  })
+);
+
+const adminChangePassword = asyncHandler(async (req, res) =>
+  handleChangePassword({
+    req,
+    res,
+    requireAdmin: true,
+    signToken: signAdminToken,
+    formatAccount: formatAdmin,
+    accountKey: 'admin',
+  })
+);
+
 module.exports = {
   registerSchema,
   loginSchema,
+  changePasswordSchema,
   register,
   login,
   getMe,
   adminLogin,
   getAdminMe,
+  changePassword,
+  adminChangePassword,
 };

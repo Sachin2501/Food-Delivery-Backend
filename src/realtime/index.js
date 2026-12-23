@@ -119,7 +119,7 @@ function initRealtime(httpServer, options = {}) {
       if (token) {
         let decoded;
         try {
-          decoded = jwt.verify(token, env.jwtSecret);
+          decoded = jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] });
         } catch (_err) {
           return next(new Error('Unauthorized: Invalid or expired token'));
         }
@@ -128,13 +128,19 @@ function initRealtime(httpServer, options = {}) {
           return next(new Error('Unauthorized: Invalid token payload'));
         }
 
-        // Always re-read user & role from DB so revoked/demoted tokens cannot access rooms
+        // Always re-read user, role & tokenVersion from DB so revoked/demoted tokens cannot access rooms
         const user = await User.findById(decoded.id)
-          .select('_id role')
+          .select('_id role +tokenVersion')
           .lean();
 
         if (!user) {
           return next(new Error('Unauthorized: User not found'));
+        }
+
+        const currentVersion = Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0;
+        const tokenVersion = Number.isInteger(decoded.tv) ? decoded.tv : 0;
+        if (tokenVersion !== currentVersion) {
+          return next(new Error('Unauthorized: Session expired'));
         }
 
         const userId = String(user._id);
@@ -374,6 +380,22 @@ function emitStatsChanged() {
   }
 }
 
+function disconnectUserSockets(userId) {
+  if (!io || !userId) return 0;
+
+  const targetId = resolveId(userId);
+  let disconnected = 0;
+
+  for (const socket of io.sockets.sockets.values()) {
+    if (socket.data && socket.data.user && socket.data.user.id === targetId) {
+      socket.disconnect(true);
+      disconnected += 1;
+    }
+  }
+
+  return disconnected;
+}
+
 module.exports = {
   DEFAULT_MAX_TOTAL_SOCKETS,
   DEFAULT_MAX_SOCKETS_PER_IP,
@@ -383,6 +405,7 @@ module.exports = {
   closeRealtime,
   getIO,
   resetStatsDebounce,
+  disconnectUserSockets,
   emitCatalogChanged,
   emitOrderNew,
   emitOrderUpdated,
