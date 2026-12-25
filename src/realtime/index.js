@@ -128,9 +128,9 @@ function initRealtime(httpServer, options = {}) {
           return next(new Error('Unauthorized: Invalid token payload'));
         }
 
-        // Always re-read user, role & tokenVersion from DB so revoked/demoted tokens cannot access rooms
+        // Always re-read user, role, tokenVersion & passwordChangedAt from DB so revoked/demoted tokens cannot access rooms
         const user = await User.findById(decoded.id)
-          .select('_id role +tokenVersion')
+          .select('_id role +tokenVersion +passwordChangedAt')
           .lean();
 
         if (!user) {
@@ -141,6 +141,13 @@ function initRealtime(httpServer, options = {}) {
         const tokenVersion = Number.isInteger(decoded.tv) ? decoded.tv : 0;
         if (tokenVersion !== currentVersion) {
           return next(new Error('Unauthorized: Session expired'));
+        }
+
+        if (user.passwordChangedAt && typeof decoded.iat === 'number') {
+          const changedAtSec = Math.floor(new Date(user.passwordChangedAt).getTime() / 1000);
+          if (decoded.iat < changedAtSec) {
+            return next(new Error('Unauthorized: Session expired'));
+          }
         }
 
         const userId = String(user._id);

@@ -12,7 +12,10 @@ const {
   recordFailedLoginAttempt,
   clearFailedLoginAttempts,
 } = require('../utils/loginLockout');
-const { sendPasswordResetEmail } = require('../utils/email');
+const {
+  sendPasswordResetEmail,
+  sendPasswordChangedConfirmationEmail,
+} = require('../utils/email');
 const { disconnectUserSockets } = require('../realtime');
 const asyncHandler = require('../utils/asyncHandler');
 
@@ -65,22 +68,28 @@ const loginSchema = Joi.object({
   password: Joi.string().min(1).max(128).required(),
 });
 
+const strongNewPasswordField = Joi.string()
+  .min(8)
+  .max(128)
+  .custom((value, helpers) => {
+    if (Buffer.byteLength(value, 'utf8') > 72) {
+      return helpers.error('string.maxBytes');
+    }
+    if (!/[a-zA-Z]/.test(value) || !/[0-9]/.test(value)) {
+      return helpers.error('string.alphanumMix');
+    }
+    return value;
+  }, 'password complexity and bcrypt 72-byte limit')
+  .required()
+  .messages({
+    'string.min': 'Password must be at least 8 characters long',
+    'string.maxBytes': 'Password must not exceed 72 bytes',
+    'string.alphanumMix': 'Password must contain both letters and numbers',
+  });
+
 const changePasswordSchema = Joi.object({
   currentPassword: Joi.string().min(1).max(128).required(),
-  newPassword: Joi.string()
-    .min(8)
-    .max(128)
-    .custom((value, helpers) => {
-      if (Buffer.byteLength(value, 'utf8') > 72) {
-        return helpers.error('string.maxBytes');
-      }
-      return value;
-    }, 'bcrypt 72-byte limit')
-    .required()
-    .messages({
-      'string.min': 'Password must be at least 8 characters long',
-      'string.maxBytes': 'Password must not exceed 72 bytes',
-    }),
+  newPassword: strongNewPasswordField,
 });
 
 const forgotPasswordSchema = Joi.object({
@@ -103,20 +112,7 @@ const resetPasswordSchema = Joi.object({
     .messages({
       'string.pattern.base': 'Invalid or expired password reset token.',
     }),
-  newPassword: Joi.string()
-    .min(8)
-    .max(128)
-    .custom((value, helpers) => {
-      if (Buffer.byteLength(value, 'utf8') > 72) {
-        return helpers.error('string.maxBytes');
-      }
-      return value;
-    }, 'bcrypt 72-byte limit')
-    .required()
-    .messages({
-      'string.min': 'Password must be at least 8 characters long',
-      'string.maxBytes': 'Password must not exceed 72 bytes',
-    }),
+  newPassword: strongNewPasswordField,
 });
 
 function normalizeEmail(rawEmail) {
@@ -475,6 +471,16 @@ async function handleChangePassword({
   await clearFailedLoginAttempts(normalizedEmail, req.ip);
   disconnectUserSockets(updatedUser._id);
 
+  // Best-effort confirmation email (never logs passwords, tokens, or full bodies)
+  try {
+    await sendPasswordChangedConfirmationEmail({
+      to: updatedUser.email,
+      isAdmin: updatedUser.role === 'admin',
+    });
+  } catch (err) {
+    logSafeEmailError('password-changed confirmation email', err);
+  }
+
   const token =
     updatedUser.role === 'admin'
       ? signAdminToken(updatedUser)
@@ -517,6 +523,26 @@ function hashResetToken(rawToken) {
     .digest('hex');
 }
 
+function logSafeEmailError(context, err) {
+  const parts = [`[WARN] Failed to send ${context}:`];
+  if (err && typeof err.statusCode === 'number') {
+    parts.push(`HTTP ${err.statusCode}`);
+  }
+  if (err && err.providerCode) {
+    parts.push(`code=${err.providerCode}`);
+  }
+  if (err && err.providerMessage) {
+    parts.push(`message=${err.providerMessage}`);
+  } else if (err && err.code === 'TIMEOUT') {
+    parts.push('timeout');
+  } else if (err && err.message) {
+    parts.push(String(err.message).slice(0, 120));
+  } else {
+    parts.push('Unknown error');
+  }
+  console.error(parts.join(' '));
+}
+
 async function handleForgotPassword({ req, res, requireAdmin, resetBaseUrl }) {
   const { email, hp, formTs, turnstileToken } = req.body;
 
@@ -549,14 +575,17 @@ async function handleForgotPassword({ req, res, requireAdmin, resetBaseUrl }) {
     .select('_id email role')
     .lean();
 
-  // Always return the exact same 200 message for unknown emails or non-admin accounts
-  if (!user || (requireAdmin && user.role !== 'admin')) {
+  const expectedRole = requireAdmin ? 'admin' : 'user';
+
+  // Always return the exact same 200 message and do similar async work for unknown/wrong-role accounts
+  if (!user || user.role !== expectedRole) {
+    await bcrypt.compare('timing_normalization_probe', DUMMY_PASSWORD_HASH);
     return sendSuccess(res, {}, FORGOT_PASSWORD_MESSAGE, 200);
   }
 
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashResetToken(rawToken);
-  const ttlMinutes = env.passwordResetTtlMinutes || 15;
+  const ttlMinutes = env.passwordResetTtlMinutes || 30;
   const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
 
   await User.findByIdAndUpdate(user._id, {
@@ -575,12 +604,7 @@ async function handleForgotPassword({ req, res, requireAdmin, resetBaseUrl }) {
       isAdmin: requireAdmin,
     });
   } catch (err) {
-    if (env.nodeEnv !== 'test') {
-      console.error(
-        '[WARN] Failed to send password reset email:',
-        err && err.message ? err.message : 'Unknown error'
-      );
-    }
+    logSafeEmailError('password reset email', err);
   }
 
   return sendSuccess(res, {}, FORGOT_PASSWORD_MESSAGE, 200);
@@ -648,6 +672,16 @@ async function handleResetPassword({ req, res, requireAdmin }) {
 
   await clearFailedLoginAttempts(normalizedEmail, req.ip);
   disconnectUserSockets(updatedUser._id);
+
+  // Best-effort confirmation email (never blocks reset success or leaks secrets)
+  try {
+    await sendPasswordChangedConfirmationEmail({
+      to: updatedUser.email,
+      isAdmin: updatedUser.role === 'admin',
+    });
+  } catch (err) {
+    logSafeEmailError('password-reset confirmation email', err);
+  }
 
   return sendSuccess(
     res,

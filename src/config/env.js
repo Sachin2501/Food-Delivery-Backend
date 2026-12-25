@@ -38,11 +38,12 @@ const env = {
     fromName: (process.env.EMAIL_FROM_NAME || 'Food Delivery')
       .replace(/[\r\n<>"]/g, '')
       .trim(),
+    testTo: (process.env.TEST_EMAIL_TO || '').trim(),
   },
   passwordResetTtlMinutes: (() => {
     const parsed = Number(process.env.PASSWORD_RESET_TOKEN_TTL_MIN);
     if (!Number.isFinite(parsed) || parsed < 5 || parsed > 60) {
-      return 15;
+      return 30;
     }
     return Math.floor(parsed);
   })(),
@@ -96,9 +97,16 @@ function validateStartupEnv(config = env) {
     );
   }
 
-  if (!config.email.apiKey || !config.email.from) {
+  if (
+    config.email.provider === 'brevo' &&
+    (!config.email.apiKey || !config.email.from)
+  ) {
     console.warn(
-      '[WARN] EMAIL_API_KEY or EMAIL_FROM is not configured. Server will start, but forgot-password emails will not be sent until both are set.'
+      '[WARN] EMAIL_PROVIDER=brevo but EMAIL_API_KEY or EMAIL_FROM is missing. Server will start, but password reset emails will not be sent until both are set.'
+    );
+  } else if (!config.email.apiKey || !config.email.from) {
+    console.warn(
+      '[WARN] EMAIL_API_KEY or EMAIL_FROM is not configured. Server will start, but password reset emails will not be sent until both are set.'
     );
   } else if (
     config.email.provider !== 'brevo' &&

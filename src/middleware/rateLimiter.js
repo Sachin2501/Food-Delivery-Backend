@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { rateLimit, MemoryStore } = require('express-rate-limit');
 const { sendError } = require('../utils/apiResponse');
 
@@ -71,6 +72,39 @@ const passwordResetRateLimiter = createLimiter({
   message: 'Too many password reset requests. Please try again after 15 minutes.',
 });
 
+// Forgot password: max 3 per hour per IP
+const forgotPasswordIpLimiter = createLimiter({
+  windowMs: 60 * 60 * 1000, // 1 hour
+  max: 3,
+  fallbackRetrySeconds: 3600,
+  message: 'Too many password reset requests. Please try again after an hour.',
+});
+
+// Forgot password: max 3 per hour per email (hashed key so raw emails are not retained in memory)
+const forgotPasswordEmailLimiter = createLimiter({
+  windowMs: 60 * 60 * 1000, // 1 hour
+  max: 3,
+  fallbackRetrySeconds: 3600,
+  keyGenerator: (req) => {
+    const rawEmail =
+      req.body && typeof req.body.email === 'string'
+        ? req.body.email.trim().toLowerCase()
+        : '';
+    if (!rawEmail) return `ip:${req.ip}`;
+    return `email:${crypto.createHash('sha256').update(rawEmail).digest('hex')}`;
+  },
+  message: 'Too many password reset requests. Please try again after an hour.',
+});
+
+// Change password: max 5 per hour per authenticated user
+const changePasswordRateLimiter = createLimiter({
+  windowMs: 60 * 60 * 1000, // 1 hour
+  max: 5,
+  fallbackRetrySeconds: 3600,
+  keyGenerator: (req) => (req.user && req.user._id ? `user:${req.user._id}` : req.ip),
+  message: 'Too many password change attempts. Please try again after an hour.',
+});
+
 // POST /api/orders: max 10 per hour per authenticated user
 const orderRateLimiter = createLimiter({
   windowMs: 60 * 60 * 1000, // 1 hour
@@ -106,6 +140,9 @@ module.exports = {
   registerDailyLimiter,
   loginRateLimiter,
   passwordResetRateLimiter,
+  forgotPasswordIpLimiter,
+  forgotPasswordEmailLimiter,
+  changePasswordRateLimiter,
   orderRateLimiter,
   adminUploadRateLimiter,
   apiRateLimiter,

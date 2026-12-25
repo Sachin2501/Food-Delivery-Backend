@@ -19,6 +19,9 @@ const {
   registerDailyLimiter,
   loginRateLimiter,
   passwordResetRateLimiter,
+  forgotPasswordIpLimiter,
+  forgotPasswordEmailLimiter,
+  changePasswordRateLimiter,
 } = require('../middleware/rateLimiter');
 
 const router = express.Router();
@@ -33,8 +36,9 @@ router.post(
 router.post('/login', loginRateLimiter, validate(loginSchema), login);
 router.post(
   '/forgot-password',
-  passwordResetRateLimiter,
+  forgotPasswordIpLimiter,
   validate(forgotPasswordSchema),
+  forgotPasswordEmailLimiter,
   forgotPassword
 );
 router.post(
@@ -45,8 +49,8 @@ router.post(
 );
 router.post(
   '/change-password',
-  loginRateLimiter,
   protect,
+  changePasswordRateLimiter,
   validate(changePasswordSchema),
   changePassword
 );

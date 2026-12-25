@@ -67,7 +67,7 @@ Render-ready **Node.js 18+ / Express / MongoDB Atlas M0 (Mongoose) / Socket.IO**
     ├── scripts/
     │   ├── cleanupCancelledOrders.js # Optional old unpaid Cancelled order cleanup
     │   ├── createIndexes.js     # Raw-driver index sync & unique email verification (auto-runs in prod)
-    │   └── syncIndexes.js       # Mongoose model syncIndexes utility
+    │   └── testEmail.js         # Sends a test email via configured provider (npm run email:test)
     ├── seed/
     │   └── seedAdmin.js         # Idempotent admin creator/promoter from ADMIN_* env vars (auto-runs in prod)
     └── utils/
@@ -108,7 +108,8 @@ Configure `.env` locally (never commit `.env`; `.env.example` is also excluded v
 | `EMAIL_API_KEY` | *(Optional)* API key for your configured email provider (Brevo or Resend) |
 | `EMAIL_FROM` | *(Optional)* Verified sender email address (e.g. `noreply@yourdomain.com`) |
 | `EMAIL_FROM_NAME` | *(Optional)* Sender display name (default `Food Delivery`) |
-| `PASSWORD_RESET_TOKEN_TTL_MIN` | *(Optional)* Password reset token lifetime in minutes (default `15`, clamped `5`–`60`) |
+| `PASSWORD_RESET_TOKEN_TTL_MIN` | *(Optional)* Password reset token lifetime in minutes (default `30`, clamped `5`–`60`) |
+| `TEST_EMAIL_TO` | *(Optional)* Recipient email address used by `npm run email:test` |
 | `TURNSTILE_SECRET` | *(Optional)* Cloudflare Turnstile secret key for server-side registration & forgot-password verification |
 | `CANCELLED_RETENTION_DAYS` | *(Optional)* Default retention window for `npm run db:cleanup-cancelled` (default `90`, min `7`) |
 
@@ -139,6 +140,7 @@ npm run dev          # Starts server with nodemon on http://localhost:5000
 | `npm run dev` | Start dev server with auto-reload (`nodemon src/server.js`) |
 | `npm run db:indexes` | Manually run `src/scripts/createIndexes.js` to create all collection indexes and verify unique `users.email` |
 | `npm run seed:admin` | Manually create/promote the admin account from `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME` |
+| `npm run email:test` | Sends a test email to `TEST_EMAIL_TO` using the configured provider (`brevo`/`resend`) and prints success or safe error details |
 | `npm run db:cleanup-cancelled` | Safely removes old unpaid `Cancelled` orders (`--dry-run` supported, `--days=90` default, min `7`) |
 
 ---
@@ -217,17 +219,19 @@ Every `429 Too Many Requests` response includes a **`Retry-After`** header (in s
 | Global `/api/*` *(excl. `/health` & `/api/payment/webhook`)* | 300 req / 15 min | Client IP | `429` + `Retry-After` |
 | `POST /api/auth/register` | 5 / hour **and** 20 / day | Client IP | `429` + `Retry-After` |
 | `POST /api/auth/login` & `POST /api/admin/auth/login` | 10 / 15 min | Client IP | `429` + `Retry-After` |
-| `POST /api/auth/change-password` & `POST /api/admin/change-password` | 10 / 15 min *(shared login limiter)* | Client IP | `429` + `Retry-After` |
-| `POST /api/auth/forgot-password`, `reset-password` & `/api/admin/forgot-password`, `reset-password` | 5 / 15 min | Client IP | `429` + `Retry-After` |
+| `POST /api/auth/change-password` & `POST /api/admin/change-password` | 5 / hour | Authenticated User ID | `429` + `Retry-After` |
+| `POST /api/auth/forgot-password` & `POST /api/admin/forgot-password` | 3 / hour **and** 3 / hour | Client IP **and** hashed email | `429` + `Retry-After` |
+| `POST /api/auth/reset-password` & `POST /api/admin/reset-password` | 5 / 15 min | Client IP | `429` + `Retry-After` |
 | Failed login lockout *(customer & admin login / change-password)* | 5 failed attempts / 15 min -> **15 min lockout** | SHA-256 hash of `normalizedEmail \| clientIp` (Mongo `LoginLockout` + TTL) | `429` + `Retry-After` + `"Too many failed attempts. Please try again in 15 minutes."` (same for existing & non-existing emails) |
 | `POST /api/orders` | 10 / hour | Authenticated User ID | `429` + `Retry-After` |
 | Admin uploads (`POST/PUT /api/admin/vendors`, `/api/admin/products`) | 30 / hour | Authenticated Admin ID | `429` + `Retry-After` |
 
 Additional hardening:
 - **Constant-time login & password change**: `bcrypt.compare` always runs (using a dummy hash for unknown/missing accounts); `/api/admin/auth/login` and `/api/admin/change-password` return generic `401 "Invalid email or password"` for wrong passwords and non-admin accounts (no `403` account-existence/role leak).
-- **Session invalidation on password change**: `POST /api/auth/change-password` and `POST /api/admin/change-password` verify the current password, enforce 8–72 UTF-8 bytes + common-password/email/reuse checks, increment `User.tokenVersion` (plus record `passwordChangedAt`), immediately disconnect active Socket.IO sessions for that user, and issue a fresh HS256-pinned JWT. All previously issued JWTs fail immediately with `401`.
+- **Session invalidation on password change/reset**: Both change-password and reset-password enforce 8–72 UTF-8 bytes + letters & numbers + common-password/email checks, increment `User.tokenVersion` and set `passwordChangedAt`, immediately disconnect active Socket.IO sessions for that user, send a best-effort confirmation email, and invalidate all previously issued HS256-pinned JWTs (`401`).
+- **Response headers**: `helmet({ referrerPolicy: { policy: 'no-referrer' } })` ensures `Referrer-Policy: no-referrer` on all responses so reset URLs/tokens are never leaked in `Referer` headers.
 - **Registration checks**: Optional `hp` honeypot (must be empty), optional `formTs` (>= 2 s elapsed), optional Cloudflare Turnstile (`TURNSTILE_SECRET`), password min 8 chars + common-password blocklist (`src/config/commonPasswords.json`), disposable-email blocklist (`src/config/disposableDomains.json`), email lowercase+trim normalization.
-- **Payloads**: Hard `100kb` JSON/URL-encoded body limit, `express-mongo-sanitize`, `helmet`, strict CORS (`CLIENT_URL`, `ADMIN_URL`; localhost only in non-production), no request body logging, no stack traces in production.
+- **Payloads**: Hard `100kb` JSON/URL-encoded body limit, `express-mongo-sanitize`, `helmet`, strict CORS (`CLIENT_URL`, `ADMIN_URL`; localhost only in non-production), no request body/token/password/link logging, no stack traces in production.
 
 ---
 
@@ -235,19 +239,56 @@ Additional hardening:
 
 | Endpoint | Auth | Body | Success Response (`200`) |
 |---|---|---|---|
-| `POST /api/auth/forgot-password` | Public (`passwordResetRateLimiter`) | `{ email, hp?, formTs?, turnstileToken? }` | `{}` with generic message (always `200`, never leaks email existence) |
-| `POST /api/auth/reset-password` | Public (`passwordResetRateLimiter`) | `{ token, newPassword }` | `{}` (forces fresh login; revokes all existing sessions) |
-| `POST /api/admin/forgot-password` | Public (`passwordResetRateLimiter`) | `{ email, hp?, formTs?, turnstileToken? }` | `{}` with generic message (only sends email if account has `role: "admin"`) |
-| `POST /api/admin/reset-password` | Public (`passwordResetRateLimiter`) | `{ token, newPassword }` | `{}` (only resets `role: "admin"` accounts; generic `400` otherwise) |
-| `POST /api/auth/change-password` | Bearer JWT (`protect`) | `{ currentPassword, newPassword }` | `{ token, user }` (keeps `ADMIN_JWT_EXPIRES_IN` if called by an admin) |
-| `POST /api/admin/change-password` | Bearer JWT (`protect` + `adminTokenOnly`: requires both JWT `role: "admin"` and live DB `role: "admin"`, generic `401` on mismatch) | `{ currentPassword, newPassword }` | `{ token, admin }` |
+| `POST /api/auth/forgot-password` | Public (`3/hr` per IP & per email) | `{ email, hp?, formTs?, turnstileToken? }` | `{}` with generic message (always `200`; only sends mail if `role === "user"`) |
+| `POST /api/auth/reset-password` | Public (`passwordResetRateLimiter`) | `{ token, newPassword }` | `{}` (forces fresh login; revokes all existing sessions + confirmation email) |
+| `POST /api/admin/forgot-password` | Public (`3/hr` per IP & per email) | `{ email, hp?, formTs?, turnstileToken? }` | `{}` with generic message (only sends mail if `role === "admin"`) |
+| `POST /api/admin/reset-password` | Public (`passwordResetRateLimiter`) | `{ token, newPassword }` | `{}` (only resets `role: "admin"` accounts; generic `400` otherwise + confirmation email) |
+| `POST /api/auth/change-password` | Bearer JWT (`protect` + `5/hr` per user) | `{ currentPassword, newPassword }` | `{ token, user }` (keeps `ADMIN_JWT_EXPIRES_IN` if called by an admin + confirmation email) |
+| `POST /api/admin/change-password` | Bearer JWT (`protect` + `adminTokenOnly` + `5/hr` per user) | `{ currentPassword, newPassword }` | `{ token, admin }` (generic `401` for non-admin tokens + confirmation email) |
 
 Behavior & validation:
-- Reset tokens are 32 random bytes (`64` hex chars), stored only as SHA-256 hashes (`User.passwordResetTokenHash`), expire after `PASSWORD_RESET_TOKEN_TTL_MIN` (default `15` min), and are atomically cleared on first use so concurrent replays cannot reuse a token.
-- Reset links point strictly to `${CLIENT_URL}/reset-password?token=...` (customer) or `${ADMIN_URL}/reset-password?token=...` (admin) and are sent via Brevo (default) or Resend HTTP API (`EMAIL_PROVIDER`, `EMAIL_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME`) with zero extra npm dependencies.
-- Change-password shares `loginRateLimiter` (10 req / 15 min per IP) and MongoDB `LoginLockout` (5 failed attempts / 15 min -> 15 min lockout per email+IP), always runs `bcrypt.compare` (dummy hash if account/hash is missing), and returns generic `401 "Invalid email or password"` on wrong credentials or non-admin access (no `403` leak).
-- `newPassword` must be `8`–`128` chars, `<= 72` UTF-8 bytes, different from `currentPassword` (on change), not in `src/config/commonPasswords.json`, and not equal to the user's email.
-- Both change-password and reset-password atomically update `passwordHash`, set `passwordChangedAt`, increment `tokenVersion`, clear any active lockout (on success), and immediately disconnect active Socket.IO sessions for that user (`disconnectUserSockets`). All previously issued JWTs fail immediately with `401`.
+- Reset tokens are 32 random bytes (`64` hex chars), stored only as SHA-256 hashes (`User.passwordResetTokenHash`), expire after `PASSWORD_RESET_TOKEN_TTL_MIN` (default **`30` min**), overwrite any older reset token, and are atomically cleared on first use so concurrent replays cannot reuse a token.
+- Reset links use the query form **`${CLIENT_URL}/reset-password?token=<token>`** (or `${ADMIN_URL}/reset-password?token=<token>` for admin) so links survive email click tracking and never lose URL fragments. *(Client note: the frontend should accept **both** query `?token=` and fragment `#token=` for full backwards compatibility.)*
+- Password rules for change-password and reset-password: `8`–`128` chars, `<= 72` UTF-8 bytes, **must contain both letters and numbers**, different from `currentPassword` (on change), not in `src/config/commonPasswords.json`, and not equal to the user's email.
+- Both change-password and reset-password atomically update `passwordHash`, set `passwordChangedAt`, increment `tokenVersion`, clear any active `LoginLockout`, disconnect active Socket.IO sessions (`disconnectUserSockets`), and send a best-effort confirmation email.
+
+---
+
+## Email setup (Brevo)
+
+This backend uses Brevo's **HTTPS transactional API** (`POST https://api.brevo.com/v3/smtp/email`)—no SMTP ports or extra npm dependencies are required. It uses an **8-second `AbortController` timeout** and **1 automatic retry** on network errors, timeouts, or `5xx` responses.
+
+1. **Verify your sender in Brevo**:
+   - Go to **Brevo Dashboard -> Senders, Domains & Dedicated IPs -> Senders**.
+   - Add and verify the exact email address you will set in `EMAIL_FROM` (or verify your domain with SPF/DKIM records for best inbox deliverability).
+2. **Create a v3 API key**:
+   - Go to **SMTP & API -> API Keys -> Generate a new API key**.
+   - Copy the key and store it only as `EMAIL_API_KEY` in `.env` / Render (never commit it).
+3. **Disable Authorised IPs restriction**:
+   - Go to **Security -> Authorised IPs** in Brevo and **disable IP restriction** (or note that Render Free Tier outbound IPs change dynamically and will otherwise get blocked with `401`).
+4. **Disable click tracking for transactional emails**:
+   - In Brevo transactional settings, **disable click tracking** so Brevo does not rewrite/wrap `/reset-password?token=...` links.
+   - As an extra safeguard, this backend already uses query strings (`?token=`) rather than URL fragments (`#token=`), and the frontend accepts both.
+5. **Configure environment variables**:
+   ```env
+   EMAIL_PROVIDER=brevo
+   EMAIL_API_KEY=<your-brevo-v3-api-key>
+   EMAIL_FROM=noreply@yourdomain.com
+   EMAIL_FROM_NAME=Food Delivery
+   PASSWORD_RESET_TOKEN_TTL_MIN=30
+   TEST_EMAIL_TO=you@example.com
+   ```
+   *(If `EMAIL_PROVIDER=brevo` and `EMAIL_API_KEY` or `EMAIL_FROM` is missing on startup, the server logs a non-fatal warning and keeps running.)*
+6. **Verify from Render Shell (or locally)**:
+   ```bash
+   npm run email:test
+   ```
+   Prints either `Success! Test email accepted by brevo (HTTP 201)` or the safe Brevo error (`HTTP status`, `code`, `message`) without exposing secrets.
+7. **Reading Brevo transactional logs**:
+   - Open **Brevo Dashboard -> Transactional -> Logs** (or **Statistics**) to inspect statuses (`Sent`, `Delivered`, `Hard bounce`, `Soft bounce`, `Blocked`, `Deferred`) and error reasons.
+   - On the server side, failed sends log only concise lines like `[WARN] Failed to send password reset email: HTTP 401 code=unauthorized message=...` (never tokens, reset links, API keys, or email bodies).
+8. **Free daily limit note**:
+   - Brevo's free tier includes **300 transactional emails/day**. Combined with the `3/hour` per-IP and per-email forgot-password limits, this prevents accidental quota exhaustion.
 
 ---
 

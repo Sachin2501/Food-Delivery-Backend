@@ -12,8 +12,10 @@ const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const { defaultCacheControl } = require('./middleware/cacheControl');
 const {
   apiRateLimiter,
-  loginRateLimiter,
   passwordResetRateLimiter,
+  forgotPasswordIpLimiter,
+  forgotPasswordEmailLimiter,
+  changePasswordRateLimiter,
 } = require('./middleware/rateLimiter');
 const { protect, adminTokenOnly } = require('./middleware/auth');
 const { validate } = require('./middleware/validate');
@@ -48,8 +50,12 @@ app.set('trust proxy', 1);
 // Enable weak ETag generation for conditional GET / 304 Not Modified responses
 app.set('etag', 'weak');
 
-// Security headers
-app.use(helmet());
+// Security headers (explicit Referrer-Policy: no-referrer protects reset URLs/tokens)
+app.use(
+  helmet({
+    referrerPolicy: { policy: 'no-referrer' },
+  })
+);
 
 // Tiny health check mounted BEFORE logging, rate limiters, and body parsers (zero DB call)
 app.get('/health', (_req, res) => {
@@ -111,8 +117,9 @@ app.use('/api/payment', paymentRoutes);
 // Admin routes
 app.post(
   '/api/admin/forgot-password',
-  passwordResetRateLimiter,
+  forgotPasswordIpLimiter,
   validate(forgotPasswordSchema),
+  forgotPasswordEmailLimiter,
   adminForgotPassword
 );
 app.post(
@@ -123,9 +130,9 @@ app.post(
 );
 app.post(
   '/api/admin/change-password',
-  loginRateLimiter,
   protect,
   adminTokenOnly,
+  changePasswordRateLimiter,
   validate(changePasswordSchema),
   adminChangePassword
 );
