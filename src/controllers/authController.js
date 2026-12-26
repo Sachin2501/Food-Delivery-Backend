@@ -24,7 +24,8 @@ const MAX_FUTURE_CLOCK_SKEW_MS = 5000;
 const INVALID_CREDENTIALS_MESSAGE = 'Invalid email or password';
 const FORGOT_PASSWORD_MESSAGE =
   'If an account with that email exists, a password reset link has been sent.';
-const INVALID_RESET_TOKEN_MESSAGE = 'Invalid or expired password reset token.';
+const INVALID_RESET_TOKEN_MESSAGE = 'Invalid or expired reset link';
+const EXPIRED_RESET_TOKEN_MESSAGE = 'Reset link has expired';
 const LOCKED_ACCOUNT_MESSAGE =
   'Too many failed attempts. Please try again in 15 minutes.';
 
@@ -110,10 +111,17 @@ const resetPasswordSchema = Joi.object({
     .pattern(/^[a-f0-9]{64}$/i)
     .required()
     .messages({
-      'string.pattern.base': 'Invalid or expired password reset token.',
+      'string.pattern.base': INVALID_RESET_TOKEN_MESSAGE,
+      'any.required': INVALID_RESET_TOKEN_MESSAGE,
+      'string.empty': INVALID_RESET_TOKEN_MESSAGE,
     }),
-  newPassword: strongNewPasswordField,
-});
+  newPassword: strongNewPasswordField.optional(),
+  password: strongNewPasswordField.optional(),
+})
+  .or('newPassword', 'password')
+  .messages({
+    'object.missing': 'newPassword is required',
+  });
 
 function normalizeEmail(rawEmail) {
   return String(rawEmail || '').trim().toLowerCase();
@@ -611,19 +619,32 @@ async function handleForgotPassword({ req, res, requireAdmin, resetBaseUrl }) {
 }
 
 async function handleResetPassword({ req, res, requireAdmin }) {
-  const { token, newPassword } = req.body;
+  const { token } = req.body;
+  const newPassword = req.body.newPassword || req.body.password;
+  if (!token || !newPassword) {
+    throw new AppError(
+      !token ? INVALID_RESET_TOKEN_MESSAGE : 'newPassword is required',
+      400
+    );
+  }
   const tokenHash = hashResetToken(token);
   const now = new Date();
 
   const user = await User.findOne({
     passwordResetTokenHash: tokenHash,
-    passwordResetExpiresAt: { $gt: now },
   })
-    .select('_id email role')
+    .select('_id email role +passwordResetExpiresAt')
     .lean();
 
   if (!user || (requireAdmin && user.role !== 'admin')) {
     throw new AppError(INVALID_RESET_TOKEN_MESSAGE, 400);
+  }
+
+  if (
+    !user.passwordResetExpiresAt ||
+    new Date(user.passwordResetExpiresAt).getTime() <= now.getTime()
+  ) {
+    throw new AppError(EXPIRED_RESET_TOKEN_MESSAGE, 400);
   }
 
   const normalizedEmail = normalizeEmail(user.email);
@@ -683,12 +704,7 @@ async function handleResetPassword({ req, res, requireAdmin }) {
     logSafeEmailError('password-reset confirmation email', err);
   }
 
-  return sendSuccess(
-    res,
-    {},
-    'Password reset successful. Please log in with your new password.',
-    200
-  );
+  return sendSuccess(res, {}, 'Password updated successfully', 200);
 }
 
 const forgotPassword = asyncHandler(async (req, res) =>
